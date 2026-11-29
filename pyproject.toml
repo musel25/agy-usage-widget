@@ -1,0 +1,13 @@
+[project]
+name = "agy-usage-widget"
+version = "0.1.0"
+description = "Unofficial Linux GTK3 widget for Antigravity quota usage"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "musel25" }]
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/musel25/agy-usage-widget"
+Issues = "https://github.com/musel25/agy-usage-widget/issues"
