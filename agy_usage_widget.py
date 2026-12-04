@@ -23,7 +23,6 @@ label { color: #f4f4fa; }
 .title { font-size: 22px; font-weight: 800; }
 .badge { color: #c6ceff; background: #343749; border-radius: 8px; padding: 5px 10px; font-size: 11px; font-weight: 700; }
 .value { font-size: 66px; font-weight: 300; letter-spacing: -2px; }
-.value-small { font-size: 56px; }
 .unit { color: #b9bdd0; font-size: 15px; padding-bottom: 15px; }
 .remaining { color: #c6ceff; font-size: 15px; font-weight: 700; }
 .detail { font-size: 15px; font-weight: 700; }
@@ -50,13 +49,13 @@ def label(text, style="caption", xalign=0):
 def percent_text(percent):
     if percent <= 0:
         return "0%"
-    if percent < 0.1:
-        return "<0.1%"
-    if 99.9 < percent < 100:
-        return ">99.9%"
+    if percent < 1:
+        return "<1%"
+    if 99 < percent < 100:
+        return ">99%"
     if percent >= 100:
         return "100%"
-    return f"{percent:.1f}".removesuffix(".0") + "%"
+    return f"{round(percent)}%"
 
 
 def reset_text(when):
@@ -292,8 +291,6 @@ class UsageWindow(Gtk.ApplicationWindow):
         self.limits.add(label("Gemini weekly usage", "detail"))
         hero = Gtk.Box(spacing=12)
         value = label(percent_text(used), "value")
-        if 0 < used < 0.1 or 99.9 < used < 100:
-            value.get_style_context().add_class("value-small")
         hero.add(value)
         unit = label("used", "unit")
         unit.set_valign(Gtk.Align.END)
