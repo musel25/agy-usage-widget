@@ -1,4 +1,6 @@
-"""Offline contract tests for Antigravity usage parsing and formatting."""
+"""Offline contract tests for Antigravity usage parsing, account discovery, and UI."""
+import hashlib
+import json
 import tempfile
 import time
 import unittest
@@ -7,6 +9,27 @@ from unittest.mock import patch
 
 import agy_usage
 import agy_usage_widget as widget
+
+
+def collect_labels(container):
+    labels = []
+    for child in container.get_children():
+        if isinstance(child, widget.Gtk.Label):
+            labels.append(child.get_text())
+        elif hasattr(child, "get_children"):
+            labels.extend(collect_labels(child))
+    return labels
+
+
+def make_snapshot(gemini_weekly, third_party_weekly=None, plan="Google AI Pro", checked_at=None):
+    quota = {"gemini-weekly": {"remaining_fraction": gemini_weekly}}
+    if third_party_weekly is not None:
+        quota["3p-weekly"] = {"remaining_fraction": third_party_weekly}
+    return agy_usage.Snapshot(
+        rows=agy_usage.quota_rows(quota),
+        plan=plan,
+        checked_at=time.time() if checked_at is None else checked_at,
+    )
 
 
 class UsageTests(unittest.TestCase):
@@ -63,7 +86,9 @@ class UsageTests(unittest.TestCase):
             plan="Google AI Pro",
             checked_at=time.time(),
         )
-        with patch.object(widget, "load_usage", return_value=snapshot), \
+        single_account = [agy_usage.Account(id="default", name="Antigravity")]
+        with patch.object(widget, "discover_accounts", return_value=single_account), \
+                patch.object(widget, "load_usage", return_value=snapshot), \
                 patch.object(widget.UsageWindow, "show_all"), \
                 patch.object(widget.UsageWindow, "start_fetch"):
             win = widget.UsageWindow(widget.Gtk.Application())
@@ -77,15 +102,6 @@ class UsageTests(unittest.TestCase):
                 win.destroy()
 
     def test_widget_renders_whole_number_percentages(self):
-        def collect_labels(container):
-            labels = []
-            for child in container.get_children():
-                if isinstance(child, widget.Gtk.Label):
-                    labels.append(child.get_text())
-                elif hasattr(child, "get_children"):
-                    labels.extend(collect_labels(child))
-            return labels
-
         snapshot = agy_usage.Snapshot(
             rows=agy_usage.quota_rows({
                 "gemini-weekly": {"remaining_fraction": 0.6159556},
@@ -94,7 +110,9 @@ class UsageTests(unittest.TestCase):
             plan="Google AI Pro",
             checked_at=time.time(),
         )
-        with patch.object(widget, "load_usage", return_value=snapshot), \
+        single_account = [agy_usage.Account(id="default", name="Antigravity")]
+        with patch.object(widget, "discover_accounts", return_value=single_account), \
+                patch.object(widget, "load_usage", return_value=snapshot), \
                 patch.object(widget.UsageWindow, "show_all"), \
                 patch.object(widget.UsageWindow, "start_fetch"):
             win = widget.UsageWindow(widget.Gtk.Application())
@@ -106,6 +124,121 @@ class UsageTests(unittest.TestCase):
                 percent_labels = [text for text in labels if "%" in text]
                 self.assertTrue(percent_labels)
                 self.assertTrue(all("." not in text for text in percent_labels))
+            finally:
+                win.destroy()
+
+    def test_discover_accounts_reads_enabled_t3_antigravity_accounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            userdata = Path(tmp) / "userdata"
+            caches = Path(tmp) / "caches"
+            userdata.mkdir()
+            caches.mkdir()
+
+            def write_token(instance_id):
+                digest = hashlib.sha256(instance_id.encode("utf-8")).hexdigest()
+                token = userdata / "providers" / "antigravity" / digest / "antigravity-acp" / "antigravity-oauth-token"
+                token.parent.mkdir(parents=True)
+                token.write_text("{}")
+                return token
+
+            token_personal = write_token("antigravity")
+            token_work = write_token("antigravity_2")
+            write_token("antigravity_disabled")
+            write_token("codex_other")
+
+            (userdata / "settings.json").write_text(json.dumps({
+                "providerInstances": {
+                    "antigravity": {"driver": "antigravity", "displayName": "Personal", "enabled": True},
+                    "antigravity_disabled": {"driver": "antigravity", "displayName": "Disabled", "enabled": False},
+                    "codex_other": {"driver": "codex", "displayName": "Codex", "enabled": True},
+                    "antigravity_missing_token": {"driver": "antigravity", "displayName": "NoToken", "enabled": True},
+                    "antigravity_2": {"driver": "antigravity", "displayName": "Work", "enabled": True},
+                }
+            }))
+
+            with patch.object(agy_usage, "T3_USERDATA_DIR", userdata), \
+                    patch.object(agy_usage, "T3_CACHES_DIR", caches):
+                accounts = agy_usage.discover_accounts()
+
+            self.assertEqual(accounts, [
+                agy_usage.Account(id="antigravity", name="Personal", token_path=token_personal),
+                agy_usage.Account(id="antigravity_2", name="Work", token_path=token_work),
+            ])
+
+    def test_discover_accounts_falls_back_to_default_without_t3_tokens(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            userdata = Path(tmp) / "userdata"
+            caches = Path(tmp) / "caches"
+            userdata.mkdir()
+            caches.mkdir()
+            with patch.object(agy_usage, "T3_USERDATA_DIR", userdata), \
+                    patch.object(agy_usage, "T3_CACHES_DIR", caches):
+                accounts = agy_usage.discover_accounts()
+
+            self.assertEqual(accounts, [agy_usage.Account(id="default", name="Antigravity", token_path=None)])
+
+    def test_per_account_cache_paths_are_isolated(self):
+        payload_a = {"plan_tier": "Tier A", "quota": {"gemini-weekly": {"remaining_fraction": 0.4}}}
+        payload_b = {"plan_tier": "Tier B", "quota": {"gemini-weekly": {"remaining_fraction": 0.85}}}
+        with tempfile.TemporaryDirectory() as tmp:
+            base_cache = Path(tmp) / "quota.json"
+            with patch.object(agy_usage, "CACHE_PATH", base_cache):
+                agy_usage.save_usage(payload_a, account_id="acct_a")
+                agy_usage.save_usage(payload_b, account_id="acct_b")
+
+                loaded_a = agy_usage.load_usage("acct_a")
+                loaded_b = agy_usage.load_usage("acct_b")
+                self.assertIsNone(agy_usage.load_usage("default"))
+                self.assertEqual(loaded_a.plan, "Tier A")
+                self.assertAlmostEqual(loaded_a.rows[0].fraction, 0.4)
+                self.assertEqual(loaded_b.plan, "Tier B")
+                self.assertAlmostEqual(loaded_b.rows[0].fraction, 0.85)
+
+    def test_multi_account_window_renders_all_accounts_and_independent_state(self):
+        acc1 = agy_usage.Account(id="acct_1", name="Personal")
+        acc2 = agy_usage.Account(id="acct_2", name="Work")
+        snap1 = make_snapshot(0.6, third_party_weekly=0.2)
+        snap2 = make_snapshot(0.85, third_party_weekly=0.9)
+        snapshots = {"acct_1": snap1, "acct_2": snap2}
+
+        with patch.object(widget, "discover_accounts", return_value=[acc1, acc2]), \
+                patch.object(widget, "load_usage", side_effect=snapshots.get), \
+                patch.object(widget.UsageWindow, "show_all"), \
+                patch.object(widget.UsageWindow, "start_fetch"):
+            win = widget.UsageWindow(widget.Gtk.Application())
+            try:
+                labels = collect_labels(win)
+                self.assertIn("Personal", labels)
+                self.assertIn("Work", labels)
+                self.assertIn("2 accounts", labels)
+                self.assertIn("40%", labels)
+                self.assertIn("15%", labels)
+
+                self.assertTrue(win.sections[0].details.get_expanded())
+                self.assertTrue(win.sections[1].details.get_expanded())
+                win.sections[0].details.set_expanded(False)
+                win.render()
+                self.assertFalse(win.sections[0].details.get_expanded())
+                self.assertTrue(win.sections[1].details.get_expanded())
+
+                win.finish_fetch(win.sections[0], None, "Temporary error")
+                self.assertEqual(win.sections[0].status.get_text(), "Saved quota · refresh failed")
+                self.assertTrue(win.sections[1].status.get_text().startswith("Updated at "))
+                self.assertEqual(win.sections[1].snapshot, snap2)
+            finally:
+                win.destroy()
+
+        with patch.object(widget, "discover_accounts", return_value=[acc1, acc2]), \
+                patch.object(widget, "load_usage", side_effect=lambda acct_id: snap2 if acct_id == "acct_2" else None), \
+                patch.object(widget.UsageWindow, "show_all"), \
+                patch.object(widget.UsageWindow, "start_fetch"):
+            win = widget.UsageWindow(widget.Gtk.Application())
+            try:
+                win.finish_fetch(win.sections[0], None, "No quota data")
+                self.assertEqual(win.sections[0].status.get_text(), "Could not update")
+                self.assertIn("No quota data", collect_labels(win.sections[0].limits))
+                self.assertTrue(win.sections[1].status.get_text().startswith("Updated at "))
+                self.assertEqual(win.sections[1].snapshot, snap2)
             finally:
                 win.destroy()
 
