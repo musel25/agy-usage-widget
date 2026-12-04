@@ -11,9 +11,9 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk
+from gi.repository import Gdk, GLib, Gtk, Pango
 
-from agy_usage import UsageUnavailable, fetch_usage, load_usage, save_usage
+from agy_usage import Account, UsageUnavailable, discover_accounts, fetch_usage, load_usage, save_usage
 
 
 CSS = b"""
@@ -21,6 +21,7 @@ window { background: transparent; font-family: Lato, sans-serif; }
 .panel { background: #22232a; border: 1px solid #494c59; border-radius: 22px; }
 label { color: #f4f4fa; }
 .title { font-size: 22px; font-weight: 800; }
+.account-title { font-size: 18px; font-weight: 800; }
 .badge { color: #c6ceff; background: #343749; border-radius: 8px; padding: 5px 10px; font-size: 11px; font-weight: 700; }
 .value { font-size: 66px; font-weight: 300; letter-spacing: -2px; }
 .unit { color: #b9bdd0; font-size: 15px; padding-bottom: 15px; }
@@ -35,7 +36,7 @@ button:hover { background: #363a4c; border-color: #c6ceff; }
 button:focus, expander:focus { outline: 2px solid #c6ceff; outline-offset: 2px; }
 button:disabled { color: #a4a8be; border-color: #555970; }
 .close { border: none; padding: 5px 7px; }
-separator { background: #454855; min-height: 1px; }
+separator { background: #454855; min-width: 1px; min-height: 1px; }
 expander { color: #b9bdd0; }
 """
 
@@ -125,132 +126,50 @@ def usage_row(name, row):
     return box
 
 
-class UsageWindow(Gtk.ApplicationWindow):
-    def __init__(self, app):
-        super().__init__(application=app, title="Antigravity Usage")
-        self.set_default_size(424, -1)
-        self.set_resizable(False)
-        self.set_decorated(False)
-        self.set_keep_above(True)
-        self.set_position(Gtk.WindowPosition.CENTER)
-        self.set_skip_taskbar_hint(True)
-        self.set_skip_pager_hint(True)
-        self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
-        visual = self.get_screen().get_rgba_visual()
-        if visual:
-            self.set_visual(visual)
-        self.set_app_paintable(True)
-        self.alive = True
+class AccountSection:
+    """State and widgets for one Antigravity account."""
+
+    def __init__(self, account):
+        self.account = account
+        self.snapshot = load_usage(account.id)
         self.busy = False
-        self.cancel = threading.Event()
-        self.snapshot = load_usage()
         self.details = None
-        self.connect("destroy", self.on_destroy)
-        self.connect("key-press-event", self.on_key)
-
-        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        panel.get_style_context().add_class("panel")
-        self.add(panel)
-        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        content.props.margin = 28
-        panel.add(content)
-
-        header = Gtk.Box(spacing=10)
-        content.add(header)
-        header.pack_start(label("Antigravity", "title"), False, False, 0)
         self.badge = label("Usage", "badge")
         self.badge.set_valign(Gtk.Align.CENTER)
-        header.pack_start(self.badge, False, False, 0)
-        close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
-        close.get_style_context().add_class("close")
-        close.set_tooltip_text("Close (Esc)")
-        close.get_accessible().set_name("Close widget")
-        close.connect("clicked", lambda *_: self.destroy())
-        header.pack_end(close, False, False, 0)
-
         self.limits = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        self.limits.set_margin_top(24)
-        content.add(self.limits)
-        divider = Gtk.Separator()
-        divider.set_margin_top(20)
-        divider.set_margin_bottom(16)
-        content.add(divider)
-
-        footer = Gtk.Box(spacing=12)
-        content.add(footer)
         self.status = label("", "status")
         self.status.set_line_wrap(True)
-        self.status.set_max_width_chars(33)
-        footer.pack_start(self.status, True, True, 0)
-        self.refresh = Gtk.Button(label="Refresh")
-        self.refresh.set_tooltip_text("Refresh usage (R)")
-        self.refresh.connect("clicked", lambda *_: self.start_fetch())
-        footer.pack_end(self.refresh, False, False, 0)
-        hint = label("Super + Shift + Y  ·  Mouse 12  ·  Esc to close", "status")
-        hint.set_margin_top(16)
-        content.add(hint)
 
-        if self.snapshot:
-            self.render()
-        else:
-            self.limits.add(label("Loading quota…"))
-        self.show_all()
-        if not self.snapshot or self.snapshot.is_stale:
-            self.start_fetch()
+    def show_loading(self):
+        for child in self.limits.get_children():
+            child.destroy()
+        self.limits.add(label("Loading quota…"))
+        self.limits.show_all()
 
-    def on_destroy(self, *_):
-        self.alive = False
-        self.cancel.set()
-
-    def on_key(self, _widget, event):
-        if event.keyval == Gdk.KEY_Escape:
-            self.destroy()
-            return True
-        if event.keyval in (Gdk.KEY_r, Gdk.KEY_R):
-            self.start_fetch()
-            return True
-        return False
-
-    def start_fetch(self):
-        if self.busy:
-            return
-        self.busy = True
-        self.refresh.set_sensitive(False)
+    def set_status_updating(self):
         self.status.get_style_context().remove_class("warning")
         self.status.set_tooltip_text(None)
         self.status.set_text("Showing saved quota · updating…" if self.snapshot else "Checking quota…")
 
-        def work():
-            try:
-                snapshot = save_usage(fetch_usage(self.cancel))
-            except (UsageUnavailable, OSError) as error:
-                GLib.idle_add(self.finish_fetch, None, str(error))
-            else:
-                GLib.idle_add(self.finish_fetch, snapshot, None)
-
-        threading.Thread(target=work).start()
-
-    def finish_fetch(self, snapshot, error):
-        if not self.alive:
-            return False
-        self.busy = False
-        self.refresh.set_sensitive(True)
-        if error:
-            self.status.get_style_context().add_class("warning")
-            self.status.set_tooltip_text(error)
-            if self.snapshot:
-                self.status.set_text("Saved quota · refresh failed")
-            else:
-                self.limits.get_children()[0].set_text(error)
-                self.limits.get_children()[0].set_line_wrap(True)
-                self.status.set_text("Could not update")
-        else:
-            self.snapshot = snapshot
-            self.render()
-        return False
+    def show_error(self, error):
+        self.status.get_style_context().add_class("warning")
+        self.status.set_tooltip_text(error)
+        if self.snapshot:
+            self.status.set_text("Saved quota · refresh failed")
+            return
+        for child in self.limits.get_children():
+            child.destroy()
+        message = label(error)
+        message.set_line_wrap(True)
+        message.set_max_width_chars(40)
+        self.limits.add(message)
+        self.limits.show_all()
+        self.status.set_text("Could not update")
 
     def render(self):
         snapshot = self.snapshot
+        if not snapshot:
+            return
         expanded = True if self.details is None else self.details.get_expanded()
         self.details = None
         for child in self.limits.get_children():
@@ -309,6 +228,191 @@ class UsageWindow(Gtk.ApplicationWindow):
             box.add(label(reset_countdown(row.reset), "detail"))
             box.add(label(reset_text(row.reset)))
             self.limits.add(box)
+
+
+class UsageWindow(Gtk.ApplicationWindow):
+    def __init__(self, app, accounts=None):
+        super().__init__(application=app, title="Antigravity Usage")
+        self.accounts = list(accounts) if accounts is not None else discover_accounts()
+        if not self.accounts:
+            self.accounts = [Account(id="default", name="Antigravity")]
+        self.sections = [AccountSection(account) for account in self.accounts]
+        single = len(self.sections) == 1
+
+        self.set_default_size(424 if single else -1, -1)
+        self.set_resizable(False)
+        self.set_decorated(False)
+        self.set_keep_above(True)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_skip_taskbar_hint(True)
+        self.set_skip_pager_hint(True)
+        self.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+        visual = self.get_screen().get_rgba_visual()
+        if visual:
+            self.set_visual(visual)
+        self.set_app_paintable(True)
+        self.alive = True
+        self.cancel = threading.Event()
+        self.connect("destroy", self.on_destroy)
+        self.connect("key-press-event", self.on_key)
+
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        panel.get_style_context().add_class("panel")
+        self.add(panel)
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        content.props.margin = 28
+        panel.add(content)
+
+        header = Gtk.Box(spacing=10)
+        content.add(header)
+        header.pack_start(label("Antigravity", "title"), False, False, 0)
+        if single:
+            header.pack_start(self.sections[0].badge, False, False, 0)
+        else:
+            count_badge = label(f"{len(self.sections)} accounts", "badge")
+            count_badge.set_valign(Gtk.Align.CENTER)
+            header.pack_start(count_badge, False, False, 0)
+        close = Gtk.Button.new_from_icon_name("window-close-symbolic", Gtk.IconSize.MENU)
+        close.get_style_context().add_class("close")
+        close.set_tooltip_text("Close (Esc)")
+        close.get_accessible().set_name("Close widget")
+        close.connect("clicked", lambda *_: self.destroy())
+        header.pack_end(close, False, False, 0)
+
+        self.limits = self.sections[0].limits
+        self.badge = self.sections[0].badge
+        self.status = self.sections[0].status
+
+        self.refresh = Gtk.Button(label="Refresh")
+        self.refresh.set_tooltip_text("Refresh usage (R)")
+        self.refresh.connect("clicked", lambda *_: self.start_fetch())
+
+        if single:
+            section = self.sections[0]
+            section.limits.set_margin_top(24)
+            content.add(section.limits)
+            divider = Gtk.Separator()
+            divider.set_margin_top(20)
+            divider.set_margin_bottom(16)
+            content.add(divider)
+
+            footer = Gtk.Box(spacing=12)
+            content.add(footer)
+            section.status.set_max_width_chars(33)
+            footer.pack_start(section.status, True, True, 0)
+            footer.pack_end(self.refresh, False, False, 0)
+            hint = label("Super + Shift + Y  ·  Mouse 12  ·  Esc to close", "status")
+            hint.set_margin_top(16)
+            content.add(hint)
+        else:
+            columns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
+            columns.set_margin_top(20)
+            content.add(columns)
+            for idx, section in enumerate(self.sections):
+                if idx > 0:
+                    columns.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
+                column = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                column.set_size_request(368, -1)
+                account_header = Gtk.Box(spacing=10)
+                account_name = label(section.account.name, "account-title")
+                account_name.set_max_width_chars(22)
+                account_name.set_ellipsize(Pango.EllipsizeMode.END)
+                account_header.pack_start(account_name, False, False, 0)
+                account_header.pack_start(section.badge, False, False, 0)
+                column.pack_start(account_header, False, False, 0)
+                section.limits.set_margin_top(16)
+                column.pack_start(section.limits, False, False, 0)
+                section.status.set_max_width_chars(44)
+                section.status.set_margin_top(16)
+                column.pack_end(section.status, False, False, 0)
+                columns.pack_start(column, False, False, 0)
+
+            divider = Gtk.Separator()
+            divider.set_margin_top(20)
+            divider.set_margin_bottom(16)
+            content.add(divider)
+
+            footer = Gtk.Box(spacing=12)
+            content.add(footer)
+            hint = label("Super + Shift + Y  ·  Mouse 12  ·  Esc to close", "status")
+            hint.set_valign(Gtk.Align.CENTER)
+            footer.pack_start(hint, True, True, 0)
+            footer.pack_end(self.refresh, False, False, 0)
+
+        for section in self.sections:
+            if section.snapshot:
+                section.render()
+            else:
+                section.show_loading()
+        self.show_all()
+        if any(not s.snapshot or s.snapshot.is_stale for s in self.sections):
+            self.start_fetch(only_stale=True)
+
+    @property
+    def details(self):
+        return self.sections[0].details
+
+    @property
+    def snapshot(self):
+        return self.sections[0].snapshot
+
+    @property
+    def busy(self):
+        return any(section.busy for section in self.sections)
+
+    def on_destroy(self, *_):
+        self.alive = False
+        self.cancel.set()
+
+    def on_key(self, _widget, event):
+        if event.keyval == Gdk.KEY_Escape:
+            self.destroy()
+            return True
+        if event.keyval in (Gdk.KEY_r, Gdk.KEY_R):
+            self.start_fetch()
+            return True
+        return False
+
+    def start_fetch(self, only_stale=False):
+        targets = [
+            section for section in self.sections
+            if not section.busy and (not only_stale or not section.snapshot or section.snapshot.is_stale)
+        ]
+        if not targets:
+            return
+        for section in targets:
+            section.busy = True
+            section.set_status_updating()
+            threading.Thread(target=self._fetch_section, args=(section,), daemon=True).start()
+        self.refresh.set_sensitive(False)
+
+    def _fetch_section(self, section):
+        try:
+            snapshot = save_usage(
+                fetch_usage(self.cancel, account=section.account),
+                account_id=section.account.id,
+            )
+        except (UsageUnavailable, OSError) as error:
+            GLib.idle_add(self.finish_fetch, section, None, str(error))
+        else:
+            GLib.idle_add(self.finish_fetch, section, snapshot, None)
+
+    def finish_fetch(self, section, snapshot, error):
+        if not self.alive:
+            return False
+        section.busy = False
+        self.refresh.set_sensitive(not any(item.busy for item in self.sections))
+        if error:
+            section.show_error(error)
+        else:
+            section.snapshot = snapshot
+            section.render()
+        return False
+
+    def render(self):
+        for section in self.sections:
+            if section.snapshot:
+                section.render()
 
 
 class UsageApplication(Gtk.Application):
