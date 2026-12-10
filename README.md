@@ -4,6 +4,8 @@
 
 Unofficial Linux GTK3 popup widget for **Antigravity CLI (`agy`)** quota usage, showing Gemini and third-party model windows.
 
+When multiple Antigravity accounts are configured in T3 Code (`~/.t3/userdata/settings.json`), the popup automatically discovers all enabled signed-in accounts and displays them side by side.
+
 ## Requirements
 
 - Linux with GTK3 and PyGObject (`python3-gi`, `python3-gi-cairo`, `gir1.2-gtk-3.0`)
